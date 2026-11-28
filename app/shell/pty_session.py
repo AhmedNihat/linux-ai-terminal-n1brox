@@ -1,3 +1,5 @@
+import select
+import errno
 import asyncio, errno, fcntl, os, secrets, shutil, signal, struct, subprocess, termios, time
 from pathlib import Path
 from typing import Callable
@@ -258,6 +260,43 @@ class PersistentBashSession:
                 return False, f"Single line exceeds {self.max_single_line_bytes}-byte canonical TTY limit."
         return True, None
 
+    def _write_all(self, data: bytes, chunk_size: int = 1024, stall_timeout: float = 5.0) -> tuple[bool, str | None]:
+        fd = self.master_fd
+        if fd is None or self._closed:
+            return False, "Shell session is not active."
+        view = memoryview(data)
+        sent = 0
+        last_progress = time.monotonic()
+        while sent < len(view):
+            if self._closed or self.master_fd is None:
+                return False, "Shell session closed during write."
+            try:
+                readable, writable, _ = select.select([fd], [fd], [], 0.1)
+            except (OSError, ValueError) as exc:
+                return False, f"PTY select error: {exc}"
+            if readable and hasattr(self, "_on_readable"):
+                self._on_readable()
+                if self._closed or self.master_fd is None:
+                    return False, "Shell session closed during write."
+            if writable:
+                end = min(sent + chunk_size, len(view))
+                try:
+                    n = os.write(fd, view[sent:end])
+                except BlockingIOError:
+                    n = 0
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        n = 0
+                    else:
+                        return False, f"PTY write error: {exc}"
+                if n > 0:
+                    sent += n
+                    last_progress = time.monotonic()
+                    continue
+            if time.monotonic() - last_progress > stall_timeout:
+                return False, "Timed out writing large command to PTY."
+        return True, None
+
     def send_command(self, text: str) -> tuple[bool, str | None]:
         ok, err = self.validate_command(text)
         if not ok or self.master_fd is None:
@@ -271,7 +310,10 @@ class PersistentBashSession:
             self._cancel_startup_timer()
             self._startup_timer = self._loop.call_later(self.STARTUP_BUFFER_SEC, self._flush_startup_buffer)
         payload = text if text.endswith("\n") else f"{text}\n"
-        os.write(self.master_fd, payload.encode("utf-8"))
+        ok_w, err_w = self._write_all(payload.encode("utf-8"))
+        if not ok_w:
+            self.command_running = False
+            return False, err_w
         return True, None
 
     def send_interrupt(self) -> None:

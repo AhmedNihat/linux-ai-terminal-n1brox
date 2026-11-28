@@ -486,6 +486,7 @@ class ActivityBeam(QWidget):
 # ───────────────────────── Widgets / Workers ─────────────────────────
 HISTORY_FILE = Path.home() / ".n1brox_history"
 MAX_HISTORY = 500
+MAX_HISTORY_ENTRY_BYTES = 4096
 
 
 import json as _json
@@ -630,7 +631,7 @@ class HistoryLineEdit(QPlainTextEdit):
             pass
 
     def record(self, cmd: str) -> None:
-        if cmd and (not self.history or self.history[-1] != cmd):
+        if cmd and len(cmd.encode("utf-8")) <= MAX_HISTORY_ENTRY_BYTES and (not self.history or self.history[-1] != cmd):
             self.history.append(cmd)
             if len(self.history) > MAX_HISTORY:
                 self.history = self.history[-MAX_HISTORY:]
@@ -739,8 +740,9 @@ class PtyShellController(QThread):
     command_ready = pyqtSignal(int, str, str, float)
     shell_error = pyqtSignal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, max_single_line_bytes: int = 4096) -> None:
         super().__init__(parent)
+        self._max_single_line_bytes = max_single_line_bytes
         self._cmd_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._stop_flag = False
         self.cwd: str = os.getcwd()
@@ -765,6 +767,7 @@ class PtyShellController(QThread):
         session = PersistentBashSession(
             on_output=lambda txt: self.output_received.emit(txt),
             on_ready=self._handle_ready,
+            max_single_line_bytes=self._max_single_line_bytes,
         )
         self.session = session
         try:
@@ -1743,7 +1746,7 @@ class N1BroXDesktopWindow(QMainWindow):
             "pending_ai_cmd": "",
             "block_cursor": None,
         }
-        sh = PtyShellController(self)
+        sh = PtyShellController(self, max_single_line_bytes=self.config.max_single_line_bytes)
         sh.cwd = start_cwd
         sh.output_received.connect(lambda txt, s_ref=st: self._on_pty_output_for(s_ref, txt))
         sh.command_ready.connect(
