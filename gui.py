@@ -33,6 +33,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
+    QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -338,7 +340,57 @@ QTabBar::tab:selected {{
     border-left: 3px solid {t['accent']};
 }}
 #CommandInput {{ font-size: 14px; padding: 11px 4px; }}
-#PromptTag {{ font-size: 13px; padding-top: 13px; }}
+
+/* ── v3 input bar: context chips on top, command line below ── */
+#ChipUser {{
+    color: {t['dim']}; background: transparent; border: none;
+    padding: 4px 2px; font-size: 11px; font-weight: bold;
+}}
+#ChipDir {{
+    color: {t['accent']}; background-color: {t['bg']};
+    border: 1px solid {t['accent']}; border-radius: 8px;
+    padding: 4px 12px; font-size: 12px; font-weight: bold;
+}}
+#ChipGit {{
+    color: {t['ok']}; background-color: {t['bg']};
+    border: 1px solid {t['border']}; border-radius: 8px;
+    padding: 4px 10px; font-size: 11px;
+}}
+#ChipVenv {{
+    color: {t['accent2']}; background-color: {t['bg']};
+    border: 1px solid {t['border']}; border-radius: 8px;
+    padding: 4px 10px; font-size: 11px;
+}}
+#InputSep {{ background-color: {t['border']}; border: none; }}
+#PromptTag {{ color: {t['accent2']}; font-size: 16px; font-weight: bold; padding: 12px 4px 0 2px; }}
+
+/* ── AI API key dialog ── */
+QDialog#KeyDialog {{ background-color: {t['panel']}; }}
+#KeyHint {{ color: {t['dim']}; font-size: 11px; }}
+#KeyMsg {{ font-size: 12px; min-height: 18px; }}
+#ProvBtn {{
+    background-color: {t['bg']}; color: {t['dim']}; border: 1px solid {t['border']};
+    border-radius: 8px; padding: 7px 14px; font-size: 12px;
+}}
+#ProvBtn:hover {{ color: {t['text']}; border: 1px solid {t['accent']}; }}
+#ProvBtn:checked {{ color: {t['accent']}; border: 1px solid {t['accent']}; font-weight: bold; }}
+#KeyInput {{
+    background-color: {t['bg']}; color: #ffffff; border: 1px solid {t['border']};
+    border-radius: 8px; padding: 9px 10px; font-size: 13px;
+    selection-background-color: {t['accent']}; selection-color: {t['bg']};
+}}
+#KeyInput:focus {{ border: 1px solid {t['accent']}; }}
+#DlgGhost {{
+    background-color: transparent; color: {t['text']}; border: 1px solid {t['border']};
+    border-radius: 8px; padding: 8px 16px;
+}}
+#DlgGhost:hover {{ color: {t['accent']}; border: 1px solid {t['accent']}; }}
+#DlgDanger {{
+    background-color: transparent; color: {t['err']}; border: 1px solid {t['err']};
+    border-radius: 8px; padding: 8px 14px; font-weight: bold; letter-spacing: 1px;
+}}
+#DlgDanger:hover {{ background-color: {t['err']}; color: #ffffff; }}
+#DlgDanger:disabled {{ color: {t['dim']}; border: 1px solid {t['border']}; background-color: transparent; }}
 """
 
 
@@ -867,6 +919,12 @@ class N1BroXDesktopWindow(QMainWindow):
         r"(?:\[sudo\]\s*password[^:]*:|(?:password|passphrase|pin)\s*(?:for\s+[^:]+)?:)\s*$",
         re.IGNORECASE,
     )
+    # (id used in the key file name, label, where to get a key) — same files the `ai key` command uses
+    AI_PROVIDERS = (
+        ("groq", "Groq", "https://console.groq.com/keys"),
+        ("gemini", "Gemini", "https://aistudio.google.com/apikey"),
+        ("openrouter", "OpenRouter", "https://openrouter.ai/keys"),
+    )
 
     def __init__(self, start_cwd: str | None = None, initial_cmd: str = "") -> None:
         super().__init__()
@@ -935,6 +993,13 @@ class N1BroXDesktopWindow(QMainWindow):
         g.setOffset(0, 0)
         w.setGraphicsEffect(g)
         self.glows.append(g)
+
+    @staticmethod
+    def _make_chip(name: str) -> QLabel:
+        chip = QLabel()
+        chip.setObjectName(name)
+        chip.setTextFormat(Qt.TextFormat.PlainText)
+        return chip
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -1041,6 +1106,15 @@ class N1BroXDesktopWindow(QMainWindow):
             sb.addWidget(b)
         sb.addSpacing(10)
 
+        sb.addWidget(self._section("◈ AI SETUP"))
+        key_btn = QPushButton("› Set AI API Key")
+        key_btn.setObjectName("SideBtn")
+        key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        key_btn.setToolTip("Add or remove your Groq / Gemini / OpenRouter API key")
+        key_btn.clicked.connect(self._open_api_key_dialog)
+        sb.addWidget(key_btn)
+        sb.addSpacing(10)
+
         sb.addWidget(self._section("◈ WAYPOINTS"))
         self.marks_list = QListWidget()
         self.marks_list.setObjectName("Marks")
@@ -1079,11 +1153,34 @@ class N1BroXDesktopWindow(QMainWindow):
         bar = QFrame()
         self.input_bar = bar
         bar.setObjectName("InputBar")
-        ib = QHBoxLayout(bar)
-        ib.setContentsMargins(8, 4, 8, 4)
+        ib = QVBoxLayout(bar)
+        ib.setContentsMargins(12, 10, 10, 6)
+        ib.setSpacing(6)
+
+        # Row 1: context chips  (user · directory · git branch · venv)
+        meta = QHBoxLayout()
+        meta.setSpacing(6)
+        self.chip_user = self._make_chip("ChipUser")
+        self.chip_dir = self._make_chip("ChipDir")
+        self.chip_git = self._make_chip("ChipGit")
+        self.chip_venv = self._make_chip("ChipVenv")
+        self.chip_dir.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        for chip in (self.chip_user, self.chip_dir, self.chip_git, self.chip_venv):
+            meta.addWidget(chip)
+        meta.addStretch(1)
+        ib.addLayout(meta)
+
+        sep = QFrame()
+        sep.setObjectName("InputSep")
+        sep.setFixedHeight(1)
+        ib.addWidget(sep)
+
+        # Row 2: ❯  [ command input ]  [EXECUTE] [STOP]
+        row = QHBoxLayout()
+        row.setSpacing(8)
         self.prompt_label = QLabel()
         self.prompt_label.setObjectName("PromptTag")
-        ib.addWidget(self.prompt_label, alignment=Qt.AlignmentFlag.AlignTop)
+        row.addWidget(self.prompt_label, alignment=Qt.AlignmentFlag.AlignTop)
         self.input_box = HistoryLineEdit(self)
         self.input_box.setObjectName("CommandInput")
         self.input_box.setFont(self.output_view.font())
@@ -1091,19 +1188,20 @@ class N1BroXDesktopWindow(QMainWindow):
         self.input_box.textEdited.connect(self._update_suggestions)
         self.input_box.popup_key_handler = self._handle_popup_key
         self.input_box.tab_pressed.connect(self._handle_tab_complete)
-        ib.addWidget(self.input_box, stretch=1)
+        row.addWidget(self.input_box, stretch=1)
         send = QPushButton("EXECUTE ⏎")
         send.setObjectName("SendBtn")
         send.setCursor(Qt.CursorShape.PointingHandCursor)
         send.clicked.connect(self._on_submit)
-        ib.addWidget(send)
+        row.addWidget(send)
         self.stop_btn = QPushButton("■ STOP")
         self.stop_btn.setObjectName("StopBtn")
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.setToolTip("Interrupt running command (Ctrl+C)")
         self.stop_btn.clicked.connect(self._interrupt_shell)
         self.stop_btn.hide()
-        ib.addWidget(self.stop_btn)
+        row.addWidget(self.stop_btn)
+        ib.addLayout(row)
 
         self._glow(bar)
         self.input_glow = self.glows[-1]
@@ -1373,6 +1471,15 @@ class N1BroXDesktopWindow(QMainWindow):
         mins, rem = divmod(int(sec), 60)
         return f"{mins}m{rem:02d}s"
 
+    def _display_cwd(self, limit: int = 42) -> str:
+        """Directory text for the chip: ~/a/b, or …/x/y/z when the path is very long."""
+        path = self._short_cwd()
+        if len(path) <= limit:
+            return path
+        tail = "/".join([p for p in path.split("/") if p][-3:])
+        short = f"…/{tail}"
+        return short if len(short) < len(path) else path
+
     def _update_prompt(self) -> None:
         if not hasattr(self, "prompt_label"):
             return
@@ -1381,17 +1488,29 @@ class N1BroXDesktopWindow(QMainWindow):
         branch = self._git_branch(cwd)
         venv_raw = getattr(self, "_active_venv", "") or ""
         venv_name = Path(venv_raw).name if venv_raw else ""
+        user = (
+            (os.environ.get("USER") or os.environ.get("LOGNAME") or Path.home().name)
+            if self.key == "n1brox"
+            else t["tag"]
+        )
 
-        parts = [
-            f"<span style='color:{t['accent2']};'>{html.escape((os.environ.get('USER') or os.environ.get('LOGNAME') or Path.home().name) if self.key == 'n1brox' else t['tag'])}</span>",
-            f"<span style='color:{t['text']};'>{html.escape(self._short_cwd())}</span>",
-        ]
-        if branch:
-            parts.append(f"<span style='color:{t['ok']};'>[⎇ {html.escape(branch)}]</span>")
-        if venv_name:
-            parts.append(f"<span style='color:{t['accent']};'>({html.escape(venv_name)})</span>")
-        parts.append(f"<span style='color:{t['accent2']};'>❯</span>")
-        self.prompt_label.setText(" ".join(parts))
+        self.chip_user.setText(f"● {user if len(user) <= 16 else user[:15] + '…'}")
+        self.chip_dir.setText(f"◈ {self._display_cwd()}")
+        self.chip_dir.setToolTip(cwd)
+        # Let a long path shrink (showing its tail) instead of forcing the window wider.
+        self.chip_dir.setMinimumWidth(0)
+        self.chip_dir.setMinimumWidth(min(90, self.chip_dir.sizeHint().width()))
+
+        self.chip_git.setText(f"⎇ {branch if len(branch) <= 24 else branch[:23] + '…'}")
+        self.chip_git.setToolTip(branch)
+        self.chip_git.setVisible(bool(branch))
+
+        self.chip_venv.setText(f"◆ {venv_name if len(venv_name) <= 20 else venv_name[:19] + '…'}")
+        self.chip_venv.setToolTip(venv_raw)
+        self.chip_venv.setVisible(bool(venv_name))
+
+        # Password / history-search modes temporarily replace this label elsewhere.
+        self.prompt_label.setText(f"<span style='color:{t['accent2']};'>❯</span>")
 
     def _update_status(self) -> None:
         if not hasattr(self, "status_left") or not hasattr(self, "status_right"):
@@ -1925,6 +2044,156 @@ class N1BroXDesktopWindow(QMainWindow):
         worker.finished.connect(_done)
         worker.start()
         self._update_status()
+
+    # ── AI API key dialog ──
+    @staticmethod
+    def _key_file(provider: str) -> Path:
+        return DEFAULT_CONFIG_DIR / f"{provider}_key"
+
+    def _has_key(self, provider: str) -> bool:
+        try:
+            kp = self._key_file(provider)
+            return kp.is_file() and bool(kp.read_text(encoding="utf-8", errors="ignore").strip())
+        except OSError:
+            return False
+
+    def _log_key_event(self, text: str, kind: str) -> None:
+        if not self._cmd_running:  # never disturb a running command's live output
+            self._start_new_block()
+            self.append_line(text, kind)
+
+    def _open_api_key_dialog(self) -> None:
+        t = self.t
+        dlg = QDialog(self)
+        dlg.setObjectName("KeyDialog")
+        dlg.setWindowTitle("Set AI API Key")
+        dlg.setModal(True)
+        dlg.setMinimumWidth(500)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(10)
+        lay.addWidget(self._section("◈ SET AI API KEY"))
+        hint = QLabel("Any one key turns AI on. Fallback order: Groq → Gemini → OpenRouter.")
+        hint.setObjectName("KeyHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # provider picker (✔ = a key is already saved)
+        group = QButtonGroup(dlg)
+        group.setExclusive(True)
+        prov_row = QHBoxLayout()
+        prov_row.setSpacing(6)
+        prov_btns: dict[str, QPushButton] = {}
+        for pid, label, _url in self.AI_PROVIDERS:
+            b = QPushButton(label)
+            b.setObjectName("ProvBtn")
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            group.addButton(b)
+            prov_row.addWidget(b)
+            prov_btns[pid] = b
+        prov_row.addStretch(1)
+        lay.addLayout(prov_row)
+        prov_btns[self.AI_PROVIDERS[0][0]].setChecked(True)
+
+        link = QLabel()
+        link.setObjectName("KeyHint")
+        link.setTextFormat(Qt.TextFormat.RichText)
+        link.setOpenExternalLinks(True)
+        lay.addWidget(link)
+
+        key_in = QLineEdit()
+        key_in.setObjectName("KeyInput")
+        key_in.setEchoMode(QLineEdit.EchoMode.Password)
+        lay.addWidget(key_in)
+
+        msg = QLabel("")
+        msg.setObjectName("KeyMsg")
+        lay.addWidget(msg)
+
+        btn_row = QHBoxLayout()
+        remove_btn = QPushButton("REMOVE KEY")
+        remove_btn.setObjectName("DlgDanger")
+        remove_btn.setAutoDefault(False)
+        remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("DlgGhost")
+        close_btn.setAutoDefault(False)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn = QPushButton("SAVE KEY")
+        save_btn.setObjectName("SendBtn")
+        save_btn.setDefault(True)  # Enter inside the key box = Save
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_row.addWidget(remove_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(save_btn)
+        lay.addLayout(btn_row)
+
+        def current() -> str:
+            return next(pid for pid, b in prov_btns.items() if b.isChecked())
+
+        def say(text: str, color: str) -> None:
+            msg.setText(f"<span style='color:{color};'>{html.escape(text)}</span>")
+
+        def refresh() -> None:
+            pid = current()
+            for p_id, label, _u in self.AI_PROVIDERS:
+                prov_btns[p_id].setText(("✔ " if self._has_key(p_id) else "") + label)
+            url = next(u for p_id, _l, u in self.AI_PROVIDERS if p_id == pid)
+            link.setText(f"Get a key: <a href='{url}' style='color:{t['accent']};'>{url}</a>")
+            has = self._has_key(pid)
+            key_in.clear()
+            key_in.setPlaceholderText("Key saved. Paste a new one to replace it" if has else "Paste your API key here")
+            remove_btn.setEnabled(has)
+
+        def on_provider(_btn=None) -> None:
+            msg.clear()
+            refresh()
+            key_in.setFocus()
+
+        def save() -> None:
+            pid = current()
+            val = key_in.text().strip().strip("<>\"'").strip()
+            if not val:
+                say("Paste your key first.", t["warn"])
+                return
+            try:
+                DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                kp = self._key_file(pid)
+                fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(val + "\n")
+                os.chmod(kp, 0o600)
+            except OSError as exc:
+                say(f"Could not save the key: {exc}", t["err"])
+                return
+            refresh()
+            say(f"Saved {pid} key. AI is ready to use.", t["ok"])
+            self._log_key_event(f"◈ Saved {pid} API key securely (chmod 600). Ready to use immediately!", "ok")
+
+        def remove() -> None:
+            pid = current()
+            try:
+                self._key_file(pid).unlink(missing_ok=True)
+            except OSError as exc:
+                say(f"Could not remove the key: {exc}", t["err"])
+                return
+            refresh()
+            say(f"Removed {pid} key.", t["warn"])
+            self._log_key_event(f"◈ Removed {pid} API key.", "warn")
+
+        group.buttonClicked.connect(on_provider)
+        save_btn.clicked.connect(save)
+        remove_btn.clicked.connect(remove)
+        close_btn.clicked.connect(dlg.accept)
+
+        refresh()
+        key_in.setFocus()
+        dlg.exec()
+        self.input_box.setFocus()
 
     def _set_password_mode(self, enabled: bool) -> None:
         if not hasattr(self, "input_box"):
