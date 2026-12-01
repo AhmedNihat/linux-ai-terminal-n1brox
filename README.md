@@ -64,15 +64,16 @@ You mistype a command. The terminal answers `command not found`. You copy the er
 
 ## Demo
 
+
 <div align="center">
 
-<a href="https://www.youtube.com/watch?v=f-jkptbtydw">
-  <img src="https://img.youtube.com/vi/f-jkptbtydw/maxresdefault.jpg" alt="Watch the N1BroX demo on YouTube" width="760">
+<a href="https://www.youtube.com/watch?v=PryYnP4jdZM">
+  <img src="https://img.youtube.com/vi/PryYnP4jdZM/maxresdefault.jpg" alt="Watch the N1BroX demo on YouTube" width="760">
 </a>
 
 <br><br>
 
-<a href="https://www.youtube.com/watch?v=f-jkptbtydw"><img alt="Watch the full demo on YouTube" src="https://img.shields.io/badge/%E2%96%B6_Watch_the_full_demo-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=02080f"></a>
+<a href="https://www.youtube.com/watch?v=PryYnP4jdZM"><img alt="Watch the full demo on YouTube" src="https://img.shields.io/badge/%E2%96%B6_Watch_the_full_demo-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=02080f"></a>
 
 </div>
 
