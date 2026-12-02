@@ -31,17 +31,39 @@ def export_output_lines(lines: list[str], filename: str, cwd: str = "") -> tuple
         return False, f"Failed to save log: {exc}"
 
 
+_FENCE_BLOCK_RE = re.compile(r"```(?:bash|sh|shell|zsh|console)?[ \t]*\n(.*?)\n?```", re.DOTALL | re.IGNORECASE)
+_FENCE_INLINE_RE = re.compile(r"```(?:(?:bash|sh|shell|zsh)\s+)?([^`\n]+?)```", re.IGNORECASE)
+
+
 def extract_shell_command(ai_text: str) -> str:
     """Extract a single clean shell command from an AI response."""
     text = ai_text.strip()
-    m = re.search(r"```(?:bash|sh)?\s*\n(.*?)\n```", text, flags=re.DOTALL | re.IGNORECASE)
+    m = _FENCE_BLOCK_RE.search(text) or _FENCE_INLINE_RE.search(text)
     if m:
         text = m.group(1).strip()
     for line in text.splitlines():
         cand = line.strip().strip("`").strip()
         if not cand or cand.startswith("#"):
             continue
-        if cand.startswith("$ "):
+        if cand.startswith(("$ ", "# ")):
             cand = cand[2:].strip()
         return cand
     return ""
+
+
+_SECRET_PATTERNS = [
+    # NAME=value where NAME looks like a credential (export, env, inline assignment)
+    re.compile(r"\b[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIALS?|AUTH)[A-Za-z0-9_]*\s*=\s*\S+", re.IGNORECASE),
+    re.compile(r"(?:^|\s)ai\s+key\s+\S+\s+\S+", re.IGNORECASE),
+    re.compile(r"\bcurl\b.*\s(?:-u|--user)\s+\S+:\S+", re.IGNORECASE),
+    re.compile(r"authorization:\s*(?:bearer|basic|token)\s+\S+", re.IGNORECASE),
+    re.compile(r"(?:--password|--token|--api-key|--secret)(?:=|\s+)\S+", re.IGNORECASE),
+    re.compile(r"\b(?:mysql|mariadb|mysqldump)\b.*\s-p\S+"),
+    re.compile(r"\b(?:sk-ant-|sk-or-|sk-|gsk_|AIza|ghp_|gho_|github_pat_|xox[abp]-|glpat-)[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),  # credentials embedded in URLs
+]
+
+
+def is_sensitive_command(cmd: str) -> bool:
+    """True if a command line looks like it carries a secret and must not be persisted."""
+    return any(p.search(cmd) for p in _SECRET_PATTERNS)

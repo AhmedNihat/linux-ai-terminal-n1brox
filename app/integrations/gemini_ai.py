@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import DEFAULT_CONFIG_DIR
+from app.integrations.claude_ai import CLAUDE_KEY_FILE, call_claude
 
 
 @dataclass
@@ -32,7 +33,7 @@ GEMINI_DIRECT_MODELS = [
 
 def _clean_key(raw: str) -> str:
     val = raw.strip()
-    if "=" in val and not val.startswith(("AIza", "sk-", "gsk_")):
+    if "=" in val and not val.startswith(("AIza", "sk-", "gsk_")):  # tolerate "KEY=value" files
         val = val.split("=", 1)[1].strip()
     return val.strip('"').strip("'")
 
@@ -239,30 +240,57 @@ class GeminiClient:
             break
         return AIResponse(ok=False, error=last_err or "OpenRouter free models unavailable.")
 
-    def generate(self, prompt: str, model: str | None = None) -> AIResponse:
+    def generate(
+        self,
+        prompt: str,
+        model: str | None = None,
+        *,
+        system: str | None = None,
+        task: str = "ask",
+    ) -> AIResponse:
+        """Try each configured provider in order: Claude -> Groq -> Gemini -> OpenRouter.
+
+        ``system`` is sent as a real system prompt to Claude and prepended to the
+        prompt for the other providers. ``task`` is "ask" (chat) or "do" (one command).
+        """
         _load_local_env()
+        claude_key = _clean_key(
+            os.environ.get("ANTHROPIC_API_KEY") or _read_key_file(CLAUDE_KEY_FILE)
+        )
         groq_key = _clean_key(os.environ.get("GROQ_API_KEY") or _read_key_file("groq_key"))
         gemini_key = _clean_key(
             os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or _read_key_file("gemini_key")
         )
         openrouter_key = _clean_key(os.environ.get("OPENROUTER_API_KEY") or _read_key_file("openrouter_key"))
+        flat_prompt = f"{system}\n\n{prompt}" if system else prompt
 
         errors: list[str] = []
 
+        if claude_key:
+            res = call_claude(
+                prompt,
+                claude_key,
+                system=system,
+                effort="low" if task == "do" else "medium",
+            )
+            if res.ok:
+                return AIResponse(ok=True, text=res.text, model=res.model)
+            errors.append(res.error)
+
         if groq_key:
-            res = self._call_groq(prompt, groq_key)
+            res = self._call_groq(flat_prompt, groq_key)
             if res.ok:
                 return res
             errors.append(res.error)
 
         if gemini_key:
-            res = self._call_google_direct(prompt, gemini_key)
+            res = self._call_google_direct(flat_prompt, gemini_key)
             if res.ok:
                 return res
             errors.append(res.error)
 
         if openrouter_key:
-            res = self._call_openrouter(prompt, openrouter_key, model or self.default_model)
+            res = self._call_openrouter(flat_prompt, openrouter_key, model or self.default_model)
             if res.ok:
                 return res
             errors.append(res.error)
@@ -272,5 +300,5 @@ class GeminiClient:
 
         return AIResponse(
             ok=False,
-            error="No API key found in ~/.config/n1brox-terminal/ (groq_key, gemini_key, or openrouter_key).",
+            error="No API key found. Run 'ai setup' (claude, groq, gemini or openrouter).",
         )

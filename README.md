@@ -203,13 +203,15 @@ Switch theme, palette, prompt identity, and AI personality instantly with `Ctrl+
 
 ## AI Copilot
 
-Runs directly on top of your live Bash session and local telemetry, with **automatic free-tier fallback** across **Groq → Google Gemini → OpenRouter**. If one provider is busy, the next one takes over.
+Runs directly on top of your live Bash session and local telemetry, with **automatic fallback** across **Claude → Groq → Google Gemini → OpenRouter**. If one provider is busy or not configured, the next one takes over.
+
+**Claude inside the terminal.** Save an Anthropic key with `ai key claude sk-ant-…` (or export `ANTHROPIC_API_KEY`) and every `ai`, `ai do`, `ai fix` and `ai explain` request goes to Claude first (default model `claude-opus-5-5`, change it with `ai model <id>`). If you use Claude Code, type `claude` to open it in a real terminal in the current directory, or `claude -p "question"` for a one-shot answer printed inline.
 
 ```mermaid
 flowchart LR
     A["Command fails"] --> B["Click 'Need help?' or run ai fix"]
     B --> C["Collect context<br/>cmd, exit code, cwd, output, distro"]
-    C --> D{{"Groq → Gemini → OpenRouter"}}
+    C --> D{{"Claude → Groq → Gemini → OpenRouter"}}
     D --> E["ONE proposed command"]
     E --> F{"Your call"}
     F -->|y| G["Runs in your Bash PTY"]
@@ -230,6 +232,7 @@ No config-file editing. Grab a free key from [Groq](https://console.groq.com/key
 
 ```text
 ai setup                                      # Check configured keys and links
+ai key claude sk-ant-1234567890abcdef         # Use Claude (tried first)
 ai key groq gsk_1234567890abcdef              # Save Groq key securely (chmod 600)
 ai key gemini AIzaSy1234567890abcdef          # Optional fallback
 ai key openrouter sk-or-v1-1234567890abcdef   # Optional fallback
@@ -309,7 +312,10 @@ On startup it reads `/etc/os-release` and auto-detects your package manager and 
 | `ai fix` | Diagnose the last failed command or syntax error and propose a fix |
 | `ai reset` | Clear AI session chat memory |
 | `ai setup` | Check configured API keys |
-| `ai key <provider> <key>` | Save a Groq / Gemini / OpenRouter key securely |
+| `ai key <provider> <key>` | Save a Claude / Groq / Gemini / OpenRouter key securely |
+| `ai model [id]` | Show or set the Claude model |
+| `ai explain [cmd]` | Explain a command, or the last output |
+| `claude` | Open Claude Code in a real terminal (`claude -p "…"` runs inline) |
 | `ai key <provider> remove` | Remove one saved key |
 | `ai key delete <provider>` | Delete one saved key (use `all` for every key) |
 | `ai key clear` | Clear all saved API keys |
@@ -383,7 +389,7 @@ linux-ai-terminal-n1brox/
 │   ├── config.py          # Persistent user configuration and custom OS identity
 │   ├── preview.py         # Built-in code, hex-dump, image, and directory previewer
 │   ├── shell/             # Persistent Bash PTY core, OSC markers, and TUI handoff
-│   ├── integrations/      # Multi-provider AI client (Groq / Gemini / OpenRouter)
+│   ├── integrations/      # Multi-provider AI client (Claude / Groq / Gemini / OpenRouter)
 │   └── system/            # Live hardware telemetry and USB/power monitoring
 ├── scripts/               # Automated venv setup and diagnostic scripts
 └── tests/                 # Pytest suite (PTY shell, handoff, productivity, AI helpers)

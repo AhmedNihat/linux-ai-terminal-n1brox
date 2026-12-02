@@ -22,7 +22,7 @@ DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "n1brox-terminal"
 class N1BroXConfig:
     """Validated user-level configuration for N1BroX Terminal."""
 
-    theme: str = "holographic_blue"
+    theme: str = "n1brox"
     center_mode: Literal["usable", "geometric"] = "usable"
     max_output_lines: int = 2000
     max_history_items: int = 1000
@@ -34,10 +34,11 @@ class N1BroXConfig:
     ai_auto_explain: bool = False
     os_name: str = "N1BroX"
     user_name: str = ""
+    claude_model: str = ""
 
     def validate(self) -> "N1BroXConfig":
         if self.theme not in THEMES:
-            self.theme = "holographic_blue"
+            self.theme = "n1brox"
         if self.center_mode not in ("usable", "geometric"):
             self.center_mode = "usable"
         self.max_output_lines = max(50, min(50000, int(self.max_output_lines)))
@@ -55,6 +56,7 @@ class N1BroXConfig:
         if not isinstance(self.os_name, str) or not self.os_name.strip():
             self.os_name = "N1BroX"
         self.user_name = self.user_name.strip() if isinstance(self.user_name, str) else ""
+        self.claude_model = self.claude_model.strip() if isinstance(self.claude_model, str) else ""
         return self
 
     @classmethod

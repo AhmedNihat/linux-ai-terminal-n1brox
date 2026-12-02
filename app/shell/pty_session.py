@@ -1,5 +1,4 @@
 import select
-import errno
 import asyncio, errno, fcntl, os, secrets, shutil, signal, struct, subprocess, termios, time
 from pathlib import Path
 from typing import Callable

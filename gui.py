@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QTabWidget,
@@ -58,9 +59,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.config import DEFAULT_CONFIG_DIR, N1BroXConfig
+from app.integrations.claude_ai import CLAUDE_DEFAULT_MODEL, claude_model
 from app.integrations.gemini_ai import GeminiClient
 from app.shell.pty_session import PersistentBashSession
-from app.system.batch2 import export_output_lines, extract_shell_command, search_output_lines
+from app.system.batch2 import (
+    export_output_lines,
+    extract_shell_command,
+    is_sensitive_command,
+    search_output_lines,
+)
 from app.system.powertools import load_bookmarks
 from app.system.telemetry import collect_hud_line
 
@@ -542,8 +549,6 @@ MAX_HISTORY_ENTRY_BYTES = 4096
 
 
 import json as _json
-from PyQt6.QtGui import QTextCursor
-from PyQt6.QtWidgets import QFrame, QPlainTextEdit
 
 
 class HistoryLineEdit(QPlainTextEdit):
@@ -677,13 +682,20 @@ class HistoryLineEdit(QPlainTextEdit):
                 ("\x1eJSON:" + _json.dumps(cmd)) if "\n" in cmd else cmd
                 for cmd in self.history[-MAX_HISTORY:]
             ]
-            HISTORY_FILE.write_text("\n".join(encoded) + "\n", encoding="utf-8")
+            fd = os.open(HISTORY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(encoded) + "\n")
             os.chmod(HISTORY_FILE, 0o600)
         except OSError:
             pass
 
     def record(self, cmd: str) -> None:
-        if cmd and len(cmd.encode("utf-8")) <= MAX_HISTORY_ENTRY_BYTES and (not self.history or self.history[-1] != cmd):
+        if (
+            cmd
+            and len(cmd.encode("utf-8")) <= MAX_HISTORY_ENTRY_BYTES
+            and not is_sensitive_command(cmd)
+            and (not self.history or self.history[-1] != cmd)
+        ):
             self.history.append(cmd)
             if len(self.history) > MAX_HISTORY:
                 self.history = self.history[-MAX_HISTORY:]
@@ -891,13 +903,14 @@ class PtyShellController(QThread):
 class AIWorker(QThread):
     finished_ai = pyqtSignal(str, str, bool, str)
 
-    def __init__(self, client: GeminiClient, model: str, prompt: str, mode: str) -> None:
+    def __init__(self, client: GeminiClient, model: str, prompt: str, mode: str, system: str | None = None) -> None:
         super().__init__()
         self.client, self.model, self.prompt, self.mode = client, model, prompt, mode
+        self.system = system
 
     def run(self) -> None:
         try:
-            res = self.client.generate(self.prompt, model=self.model)
+            res = self.client.generate(self.prompt, model=self.model, system=self.system, task=self.mode)
             used_model = getattr(res, "model", "") or ""
             if not res.ok:
                 self.finished_ai.emit(self.mode, f"[AI Error] {res.error}", False, used_model)
@@ -914,13 +927,19 @@ class N1BroXDesktopWindow(QMainWindow):
         "atop", "iotop", "nvtop", "less", "more", "man", "tmux", "screen",
         "nmtui", "alsamixer", "pulsemixer", "mc", "ranger", "yazi", "lf",
         "fzf", "lazygit", "tig", "ncdu", "cmatrix",
+        # AI coding agents with full-screen/raw-mode UIs
+        "claude", "codex", "gemini", "opencode", "aider",
     }
+    # flags that make an AI CLI print-and-exit, so it can run inline here
+    AI_CLI_INLINE_FLAGS = ("-p", "--print", "-v", "--version", "-h", "--help")
+    AI_CLI_APPS = {"claude", "codex", "gemini", "opencode", "aider"}
     PASSWORD_RE = re.compile(
         r"(?:\[sudo\]\s*password[^:]*:|(?:password|passphrase|pin)\s*(?:for\s+[^:]+)?:)\s*$",
         re.IGNORECASE,
     )
     # (id used in the key file name, label, where to get a key) — same files the `ai key` command uses
     AI_PROVIDERS = (
+        ("claude", "Claude", "https://platform.claude.com/settings/keys"),
         ("groq", "Groq", "https://console.groq.com/keys"),
         ("gemini", "Gemini", "https://aistudio.google.com/apikey"),
         ("openrouter", "OpenRouter", "https://openrouter.ai/keys"),
@@ -947,12 +966,13 @@ class N1BroXDesktopWindow(QMainWindow):
         THEMES["n1brox"]["name"] = custom_name
         THEMES["n1brox"]["tag"] = custom_name.replace(".", "")
         THEMES["n1brox"]["persona"] = THEMES["n1brox"]["persona"].replace("N1BROX", custom_name.upper())
+        if self.config.claude_model and not os.environ.get("N1BROX_CLAUDE_MODEL"):
+            os.environ["N1BROX_CLAUDE_MODEL"] = self.config.claude_model
         self.ai_client = GeminiClient(model=self.config.ai_model)
         self.shell: PtyShellController | None = None
         self.pending_ai_cmd = ""
         self._last_cmd: str = ""
         self._ai_history: list[tuple[str, str]] = []
-        self._last_ai_q: str = ""
         self._history_search_mode: bool = False
         self.hud_paused = False
         self._last_exit_code: int | None = None
@@ -1403,9 +1423,13 @@ class N1BroXDesktopWindow(QMainWindow):
             "  save [file] · copy [N|all]    export / clipboard\n"
             "  ai <question>                 ask the AI (persona follows the mode)\n"
             "  ai do <task>                  AI suggests one command, y/n to run\n"
-            "  ai fix                        AI fixes the last failed command\n"
+            "  ai fix [hint]                 AI fixes the last failed command\n"
+            "  ai explain [cmd]              explain a command, or the last output\n"
             "  ai reset                      clear AI chat memory\n"
-            "  ai setup · ai key <p> <k>     configure Groq / Gemini / OpenRouter keys\n"
+            "  ai setup · ai key <p> <k>     configure Claude / Groq / Gemini / OpenRouter keys\n"
+            "  ai model [id]                 show / set the Claude model\n"
+            "  claude                        open Claude Code in a real terminal\n"
+            "  claude -p \"question\"         one-shot Claude Code answer, inline\n"
             "  setname <NewName>             customize your terminal OS name (e.g. Saad.O.S)\n"
             "  update                        pull latest updates & dependencies\n"
             "  Ctrl+R                        search persistent command history\n"
@@ -1863,6 +1887,7 @@ class N1BroXDesktopWindow(QMainWindow):
             "active_venv": "",
             "has_ran_shell_cmd": False,
             "pending_ai_cmd": "",
+            "last_cmd": "",
             "block_cursor": None,
         }
         sh = PtyShellController(self, max_single_line_bytes=self.config.max_single_line_bytes)
@@ -1920,6 +1945,7 @@ class N1BroXDesktopWindow(QMainWindow):
         st["block_cursor"] = c
 
     def _sync_from_tab(self, st: dict) -> None:
+        self._active_tab = st
         self.output_view = st["view"]
         self.shell = st["shell"]
         self._shell_initialized = st["shell_initialized"]
@@ -1931,6 +1957,7 @@ class N1BroXDesktopWindow(QMainWindow):
         self._active_venv = st["active_venv"]
         self._has_ran_shell_cmd = st["has_ran_shell_cmd"]
         self.pending_ai_cmd = st["pending_ai_cmd"]
+        self._last_cmd = st.get("last_cmd", "")
         self._block_cursor = st.get("block_cursor")
         self._set_password_mode(self._password_mode)
         self._update_prompt()
@@ -1952,6 +1979,7 @@ class N1BroXDesktopWindow(QMainWindow):
         cur["active_venv"] = getattr(self, "_active_venv", "")
         cur["has_ran_shell_cmd"] = getattr(self, "_has_ran_shell_cmd", False)
         cur["pending_ai_cmd"] = getattr(self, "pending_ai_cmd", "")
+        cur["last_cmd"] = getattr(self, "_last_cmd", "")
         cur["block_cursor"] = getattr(self, "_block_cursor", None)
 
     def _refresh_tab_title(self, st: dict | None = None) -> None:
@@ -1971,8 +1999,9 @@ class N1BroXDesktopWindow(QMainWindow):
         if 0 <= frm < len(self._tabs) and 0 <= to < len(self._tabs):
             self._tabs.insert(to, self._tabs.pop(frm))
             self._refresh_all_tab_titles()
+            # a currentChanged fired mid-move may have loaded the wrong tab: reload (read-only)
             cur = self._current_tab()
-            if cur:
+            if cur is not None and cur is not getattr(self, "_active_tab", None):
                 self._sync_from_tab(cur)
 
     def _on_input_focus(self, focused: bool) -> None:
@@ -1992,7 +2021,13 @@ class N1BroXDesktopWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         if not getattr(self, "_tabs", None) or not (0 <= index < len(self._tabs)):
             return
-        self._sync_from_tab(self._tabs[index])
+        new_st = self._tabs[index]
+        prev = getattr(self, "_active_tab", None)
+        # Persist the outgoing tab first, otherwise its pending AI command,
+        # password prompt state and last command are lost on every switch.
+        if prev is not None and prev is not new_st and any(prev is t for t in self._tabs):
+            self._sync_to_tab(prev)
+        self._sync_from_tab(new_st)
 
     def _close_tab_by_ref(self, st: dict) -> None:
         if st in self._tabs:
@@ -2050,6 +2085,15 @@ class N1BroXDesktopWindow(QMainWindow):
     def _key_file(provider: str) -> Path:
         return DEFAULT_CONFIG_DIR / f"{provider}_key"
 
+    def _write_key(self, provider: str, value: str) -> None:
+        """Create/overwrite a key file that is 0600 from the first byte (no world-readable window)."""
+        DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        kp = self._key_file(provider)
+        fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(value + "\n")
+        os.chmod(kp, 0o600)
+
     def _has_key(self, provider: str) -> bool:
         try:
             kp = self._key_file(provider)
@@ -2074,7 +2118,7 @@ class N1BroXDesktopWindow(QMainWindow):
         lay.setContentsMargins(22, 18, 22, 16)
         lay.setSpacing(10)
         lay.addWidget(self._section("◈ SET AI API KEY"))
-        hint = QLabel("Any one key turns AI on. Fallback order: Groq → Gemini → OpenRouter.")
+        hint = QLabel("Any one key turns AI on. Fallback order: Claude → Groq → Gemini → OpenRouter.")
         hint.setObjectName("KeyHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -2161,12 +2205,7 @@ class N1BroXDesktopWindow(QMainWindow):
                 say("Paste your key first.", t["warn"])
                 return
             try:
-                DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                kp = self._key_file(pid)
-                fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(val + "\n")
-                os.chmod(kp, 0o600)
+                self._write_key(pid, val)
             except OSError as exc:
                 say(f"Could not save the key: {exc}", t["err"])
                 return
@@ -2247,6 +2286,8 @@ class N1BroXDesktopWindow(QMainWindow):
         self._stream_tail = (self._stream_tail + clean)[-240:]
         if self._cmd_running and self.PASSWORD_RE.search(self._stream_tail):
             self._set_password_mode(True)
+            if tab is not None:
+                tab["password_mode"] = True
 
     def _interrupt_shell(self) -> None:
         if not getattr(self, "_cmd_running", False) or self.shell is None:
@@ -2297,6 +2338,12 @@ class N1BroXDesktopWindow(QMainWindow):
                     idx += 1
                     continue
                 base = os.path.basename(tok)
+                if base in self.AI_CLI_APPS:
+                    rest = seg_toks[idx + 1:]
+                    # print mode / version / help, or piped input: runs fine inline
+                    if any(f in rest for f in self.AI_CLI_INLINE_FLAGS) or seg is not segments[0]:
+                        return False
+                    return True
                 if base in self.TUI_APPS:
                     return True
                 break
@@ -2424,6 +2471,8 @@ class N1BroXDesktopWindow(QMainWindow):
             st["password_mode"] = True
 
     def _on_pty_ready_for(self, st: dict, exit_code: int, cwd: str, venv: str, duration: float) -> None:
+        if getattr(self, "_active_tab", None) is st:
+            st["pending_ai_cmd"] = self.pending_ai_cmd
         first_ready = not st.get("shell_initialized", False)
         st["shell_initialized"] = True
         st["cmd_running"] = False
@@ -2744,8 +2793,7 @@ class N1BroXDesktopWindow(QMainWindow):
         if not raw:
             return
         self.input_box.clear()
-        if not raw.lower().startswith("ai key "):
-            self.input_box.record(raw)
+        self.input_box.record(raw)  # secrets (incl. 'ai key ...') are filtered inside record()
         self._execute(raw)
 
     def _execute(self, raw: str) -> None:
@@ -2808,6 +2856,7 @@ class N1BroXDesktopWindow(QMainWindow):
             return
         if self.pending_ai_cmd and lo in ("n", "no", "cancel"):
             self.pending_ai_cmd = ""
+            self._sync_to_tab()
             self._update_status()
             self.append_line("[AI Run] Cancelled.")
             return
@@ -2819,7 +2868,7 @@ class N1BroXDesktopWindow(QMainWindow):
                 self.append_line(f"[Bookmark] '{name}' not found.")
                 return
             self.append_line(f"◈ Jumping to '{name}' → {marks[name]}")
-            self._run_shell(f'cd "{marks[name]}"')
+            self._run_shell(f"cd {shlex.quote(str(marks[name]))}")
             return
 
         if lo.startswith("search "):
@@ -2834,8 +2883,6 @@ class N1BroXDesktopWindow(QMainWindow):
             return
 
         if lo in ("preview", "view") or lo.startswith(("preview ", "view ", "less ")):
-            import shlex
-
             has_shell_ops = any(op in raw for op in ("|", "&&", "||", ";", ">", "<", "`", "$(", "*", "?"))
             if not (lo.startswith("less ") and has_shell_ops):
                 try:
@@ -2898,35 +2945,37 @@ class N1BroXDesktopWindow(QMainWindow):
 
         if lo == "update":
             self.append_line("◈ Checking for updates…", "head")
+            root_q = shlex.quote(str(ROOT))
+            pip_q = shlex.quote(str(ROOT / ".venv" / "bin" / "pip"))
+            req_q = shlex.quote(str(ROOT / "requirements.txt"))
             self._run_shell(
-                f'git -C "{ROOT}" pull --ff-only && "{ROOT}/.venv/bin/pip" install -q -r "{ROOT}/requirements.txt" && echo "✅ Updated! Restart terminal to apply changes."'
+                f'git -C {root_q} pull --ff-only && {pip_q} install -q -r {req_q} && echo "✅ Updated! Restart terminal to apply changes."'
             )
             return
 
-        if lo in ("ai setup", "ai key", "ai key setup", "ai key status", "ai key help"):
-            cfg_dir = DEFAULT_CONFIG_DIR
-            short_dir = str(cfg_dir).replace(str(Path.home()), "~", 1)
+        prov_ids = tuple(pid for pid, _l, _u in self.AI_PROVIDERS)
+        prov_usage = "|".join(prov_ids)
+
+        if lo in ("ai setup", "ai key", "ai key setup", "ai key status", "ai key help", "ai status"):
+            short_dir = str(DEFAULT_CONFIG_DIR).replace(str(Path.home()), "~", 1)
             self.append_line("◈ AI API KEY SETUP & STATUS", "head")
-            self.append_line("  Auto-fallback order: 1. Groq → 2. Google Gemini → 3. OpenRouter (any 1 key works)", "dim")
-            for idx, (label, fname, url) in enumerate(
-                [
-                    ("Groq (Fastest)", "groq_key", "https://console.groq.com/keys"),
-                    ("Google Gemini", "gemini_key", "https://aistudio.google.com/apikey"),
-                    ("OpenRouter", "openrouter_key", "https://openrouter.ai/keys"),
-                ],
-                start=1,
-            ):
-                kp = cfg_dir / fname
-                has_key = kp.is_file() and bool(kp.read_text(encoding="utf-8", errors="ignore").strip())
+            order = " → ".join(f"{i}. {lbl}" for i, (_p, lbl, _u) in enumerate(self.AI_PROVIDERS, start=1))
+            self.append_line(f"  Auto-fallback order: {order} (any 1 key works)", "dim")
+            for idx, (pid, label, url) in enumerate(self.AI_PROVIDERS, start=1):
+                has_key = self._has_key(pid)
                 status = "✔ configured" if has_key else "✖ not set"
-                self.append_line(f"  {idx}. {label:<16} {status}  ·  {url}", "ok" if has_key else "dim")
+                self.append_line(f"  {idx}. {label:<12} {status}  ·  {url}", "ok" if has_key else "dim")
+            if os.environ.get("ANTHROPIC_API_KEY"):
+                self.append_line("  ✔ ANTHROPIC_API_KEY is set in the environment (Claude enabled).", "ok")
+            self.append_line(f"  Claude model: {claude_model()}  (change: ai model <id>)", "dim")
             self.append_line(
                 "◈ HOW TO SET A KEY (paste key directly — no < > brackets or quotes)\n"
+                "  ▸ Claude     : ai key claude sk-ant-YOUR_API_KEY\n"
                 "  ▸ Groq       : ai key groq gsk_YOUR_API_KEY\n"
                 "  ▸ Gemini     : ai key gemini AIzaYOUR_API_KEY\n"
                 "  ▸ OpenRouter : ai key openrouter sk-or-v1-YOUR_API_KEY\n"
                 "◈ MANAGE SAVED KEYS\n"
-                "  ▸ Remove one : ai key delete <groq|gemini|openrouter>\n"
+                f"  ▸ Remove one : ai key delete <{prov_usage}>\n"
                 "  ▸ Clear all  : ai key clear"
             )
             self.append_line(
@@ -2935,27 +2984,42 @@ class N1BroXDesktopWindow(QMainWindow):
             )
             return
 
+        if lo == "ai model" or lo.startswith("ai model "):
+            new_model = raw[8:].strip()
+            if not new_model:
+                self.append_line(f"◈ Claude model: {claude_model()}", "head")
+                self.append_line(f"  Usage: ai model <model-id>   (default: {CLAUDE_DEFAULT_MODEL}; 'ai model default' resets)", "dim")
+                return
+            if new_model.lower() == "default":
+                os.environ.pop("N1BROX_CLAUDE_MODEL", None)
+                self.config.claude_model = ""
+            else:
+                os.environ["N1BROX_CLAUDE_MODEL"] = new_model
+                self.config.claude_model = new_model
+            self.config.save()
+            self.append_line(f"◈ Claude model set to {claude_model()}.", "ok")
+            return
+
         if lo == "ai key clear" or lo == "ai key delete all":
-            cfg_dir = DEFAULT_CONFIG_DIR
             deleted = []
-            for prov in ("groq", "gemini", "openrouter"):
-                kp = cfg_dir / f"{prov}_key"
+            for prov in prov_ids:
+                kp = self._key_file(prov)
                 if kp.exists():
                     kp.unlink()
                     deleted.append(prov)
             if deleted:
-                names = ", ".join(deleted)
-                self.append_line(f"◈ Deleted API keys: {names}. Run 'ai setup' to add new keys.", "ok")
+                self.append_line(f"◈ Deleted API keys: {', '.join(deleted)}. Run 'ai setup' to add new keys.", "ok")
             else:
                 self.append_line("◈ No saved API keys found.", "dim")
             return
 
         if lo.startswith("ai key delete "):
-            prov = raw.split(None, 3)[3].strip().lower() if len(raw.split(None, 3)) >= 4 else ""
-            if prov not in ("groq", "gemini", "openrouter"):
-                self.append_line("Usage: ai key delete <groq|gemini|openrouter|all>", "warn")
+            parts = raw.split(None, 3)
+            prov = parts[3].strip().lower() if len(parts) >= 4 else ""
+            if prov not in prov_ids:
+                self.append_line(f"Usage: ai key delete <{prov_usage}|all>", "warn")
                 return
-            kp = DEFAULT_CONFIG_DIR / f"{prov}_key"
+            kp = self._key_file(prov)
             if kp.exists():
                 kp.unlink()
                 self.append_line(f"◈ Deleted {prov} API key.", "ok")
@@ -2965,21 +3029,20 @@ class N1BroXDesktopWindow(QMainWindow):
 
         if lo.startswith("ai key "):
             parts = raw.split(None, 3)
-            if len(parts) < 4 or parts[2].lower() not in ("groq", "gemini", "openrouter"):
-                self.append_line("Usage: ai key <groq|gemini|openrouter> <YOUR_API_KEY>  |  ai key delete <provider|all>  |  ai key clear", "warn")
-                self.append_line("Tip: run 'ai key setup' for provider links, examples, and key status.", "dim")
+            if len(parts) < 4 or parts[2].lower() not in prov_ids:
+                self.append_line(f"Usage: ai key <{prov_usage}> <YOUR_API_KEY>  |  ai key delete <provider|all>  |  ai key clear", "warn")
+                self.append_line("Tip: run 'ai setup' for provider links, examples, and key status.", "dim")
                 return
             provider, key_val = parts[2].lower(), parts[3].strip().strip("<>\"'")
-            cfg_dir = DEFAULT_CONFIG_DIR
-            cfg_dir.mkdir(parents=True, exist_ok=True)
-            kp = cfg_dir / f"{provider}_key"
             if key_val.lower() == "remove":
-                if kp.exists():
-                    kp.unlink()
+                self._key_file(provider).unlink(missing_ok=True)
                 self.append_line(f"◈ Removed {provider} API key.", "warn")
                 return
-            kp.write_text(key_val + "\n", encoding="utf-8")
-            os.chmod(kp, 0o600)
+            try:
+                self._write_key(provider, key_val)
+            except OSError as exc:
+                self.append_line(f"[AI Key] Could not save the key: {exc}", "err")
+                return
             self.append_line(f"◈ Saved {provider} API key securely (chmod 600). Ready to use immediately!", "ok")
             return
 
@@ -2996,7 +3059,7 @@ class N1BroXDesktopWindow(QMainWindow):
                 return
             cwd = getattr(self.shell, "cwd", None) or os.getcwd()
             exit_c = getattr(self, "_last_exit_code", None)
-            tail_out = "\n".join(self._get_lines()[-15:])
+            tail_out = "\n".join(self._get_lines()[-40:])
             self.append_line(f"◈ {self.t['tag']} diagnosing last command: {last_cmd}…")
             prompt = (
                 f"The user ran a bash command on {_LINUX_ENV_LABEL} and wants it fixed.\n"
@@ -3008,9 +3071,7 @@ class N1BroXDesktopWindow(QMainWindow):
                 + f"Give ONLY ONE corrected, safe {_LINUX_ENV_LABEL} bash command. "
                 "No explanation, no markdown, just the single command line."
             )
-            w = AIWorker(self.ai_client, self.config.ai_model, prompt, "do")
-            w.finished_ai.connect(self._on_ai_finished)
-            self._run_worker(w)
+            self._start_ai(prompt, "do")
             return
 
         if lo.startswith("ai do "):
@@ -3025,9 +3086,29 @@ class N1BroXDesktopWindow(QMainWindow):
                 f"Current working directory: {cwd}. "
                 f"No explanation, no markdown, just the single command line:\n{task}"
             )
-            w = AIWorker(self.ai_client, self.config.ai_model, prompt, "do")
-            w.finished_ai.connect(self._on_ai_finished)
-            self._run_worker(w)
+            self._start_ai(prompt, "do")
+            return
+
+        if lo == "ai explain" or lo.startswith("ai explain "):
+            target = raw[10:].strip()
+            if target:
+                self.append_line(f"◈ {self.t['tag']} explaining: {target}…")
+                prompt = (
+                    f"Explain this {_LINUX_ENV_LABEL} shell command for a developer: what each part does, "
+                    f"and any risk it carries. Keep it short.\n\nCommand: {target}"
+                )
+            else:
+                tail_out = "\n".join(self._get_lines()[-60:])
+                if not tail_out.strip():
+                    self.append_line("[AI Explain] No output to explain yet. Usage: ai explain [command]", "warn")
+                    return
+                self.append_line(f"◈ {self.t['tag']} explaining the last output…")
+                prompt = (
+                    "Explain what happened in this terminal output (errors, warnings, results) "
+                    f"and what to do next, briefly.\n\nLast command: {self._last_cmd or '(none)'}\n"
+                    f"Exit code: {self._last_exit_code}\nOutput:\n{tail_out}"
+                )
+            self._start_ai(prompt, "ask", system=self.t["persona"])
             return
 
         if lo.startswith("ai "):
@@ -3038,47 +3119,44 @@ class N1BroXDesktopWindow(QMainWindow):
             if q.lower().startswith("mode "):
                 self.append_line("Tip: use 'mode n1brox' or 'mode ultron' directly to switch personas.")
                 return
-            self._last_ai_q = q
             self.append_line(f"◈ {self.t['tag']} analysing…")
             cwd = getattr(self.shell, "cwd", None) or os.getcwd()
             hist_ctx = ""
             if self._ai_history:
                 turns = "\n".join(f"User: {uq}\nAssistant: {ua}" for uq, ua in self._ai_history[-15:])
-                hist_ctx = f"\n\nRecent conversation:\n{turns}"
+                hist_ctx = f"Recent conversation:\n{turns}\n\n"
             sys_parts = []
             ql = q.lower()
-            try:
-                import subprocess as _sp
-                _checks = [
-                    (("battery", "charge", "charging", "power", "upower", "acpi"),
-                     "upower -i $(upower -e | grep -i battery | head -n 1)"),
-                    (("disk", "storage", "space", "ssd", "nvme", "partition", "occupied", "df"),
-                     "df -h -x tmpfs -x devtmpfs -x squashfs"),
-                    (("ram", "memory", "swap"),
-                     "free -h"),
-                    (("cpu", "processor", "load", "uptime"),
-                     "uptime && lscpu | grep -E 'Model name|CPU\\(s\\)'"),
-                    (("kernel", "distro", "linux", "fedora", "ubuntu", "arch", "debian", "os version", "uname", "system info"),
-                     "uname -srm && grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release 2>/dev/null"),
-                ]
-                for _kws, _cmd in _checks:
-                    if any(k in ql for k in _kws):
-                        _res = _sp.run(["bash", "-c", _cmd], capture_output=True, text=True, timeout=2)
-                        _out = (_res.stdout or "").strip()
-                        if _out:
-                            sys_parts.append(f"$ {_cmd}\n{_out[:1800]}")
-            except Exception:
-                pass
+            _checks = [
+                (("battery", "charge", "charging", "power", "upower", "acpi"),
+                 "upower -i $(upower -e | grep -i battery | head -n 1)"),
+                (("disk", "storage", "space", "ssd", "nvme", "partition", "occupied", "df"),
+                 "df -h -x tmpfs -x devtmpfs -x squashfs"),
+                (("ram", "memory", "swap"),
+                 "free -h"),
+                (("cpu", "processor", "load", "uptime"),
+                 "uptime && lscpu | grep -E 'Model name|CPU\\(s\\)'"),
+                (("kernel", "distro", "linux", "fedora", "ubuntu", "arch", "debian", "os version", "uname", "system info"),
+                 "uname -srm && grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release 2>/dev/null"),
+            ]
+            for _kws, _cmd in _checks:
+                if any(k in ql for k in _kws):
+                    try:
+                        _res = subprocess.run(["bash", "-c", _cmd], capture_output=True, text=True, timeout=2)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    _out = (_res.stdout or "").strip()
+                    if _out:
+                        sys_parts.append(f"$ {_cmd}\n{_out[:1800]}")
             sys_ctx = ""
             if sys_parts:
                 sys_ctx = (
-                    "\n\nLive read-only telemetry from the user's laptop (use these exact figures to answer directly):\n"
+                    "Live read-only telemetry from the user's machine (use these exact figures to answer directly):\n"
                     + "\n\n".join(sys_parts)
+                    + "\n\n"
                 )
-            full_prompt = f"{self.t['persona']}\nCurrent directory: {cwd}{hist_ctx}{sys_ctx}\n\nUser: {q}"
-            w = AIWorker(self.ai_client, self.config.ai_model, full_prompt, "ask")
-            w.finished_ai.connect(self._on_ai_finished)
-            self._run_worker(w)
+            prompt = f"Current directory: {cwd}\n\n{hist_ctx}{sys_ctx}User: {q}"
+            self._start_ai(prompt, "ask", system=self.t["persona"], question=q)
             return
 
         if lo.startswith("tui "):
@@ -3102,9 +3180,30 @@ class N1BroXDesktopWindow(QMainWindow):
         if clean.strip():
             self.append_line(clean.rstrip())
 
-    def _on_ai_finished(self, mode: str, text: str, ok: bool, used_model: str = "") -> None:
+    def _start_ai(self, prompt: str, mode: str, system: str | None = None, question: str = "") -> None:
+        """Run an AI request in the background; the reply goes back to the tab that asked."""
+        st = self._current_tab()
+        w = AIWorker(self.ai_client, self.config.ai_model, prompt, mode, system=system)
+        w.finished_ai.connect(
+            lambda m, text, ok, used, s_ref=st, q=question: self._on_ai_finished(m, text, ok, used, s_ref, q)
+        )
+        self._run_worker(w)
+
+    def _on_ai_finished(
+        self, mode: str, text: str, ok: bool, used_model: str = "", st: dict | None = None, question: str = ""
+    ) -> None:
+        if st is not None and st not in self._tabs:
+            return  # the tab that asked was closed
+        is_current = st is None or self._current_tab() is st
+
+        def out(line: str, kind: str) -> None:
+            if is_current:
+                self.append_line(line, kind)
+            else:
+                self._append_to_tab(st, line, kind)
+
         if not ok:
-            self.append_line(text, "err")
+            out(text, "err")
             return
         if used_model:
             self.active_model = used_model
@@ -3113,19 +3212,22 @@ class N1BroXDesktopWindow(QMainWindow):
         if mode == "do":
             cmd = extract_shell_command(text)
             if not cmd:
-                self.append_line("[AI Run] Could not extract a valid command.")
+                out("[AI Run] Could not extract a valid command.", "warn")
                 return
-            self.pending_ai_cmd = cmd
-            self._update_status()
-            self.append_line(f"◈ Proposed command{m_badge}: {cmd}", "head")
-            self.append_line("  Type 'y' to run it, or 'n' to cancel.", "warn")
+            if is_current:
+                self.pending_ai_cmd = cmd
+                self._sync_to_tab()
+                self._update_status()
+            else:
+                st["pending_ai_cmd"] = cmd
+            out(f"◈ Proposed command{m_badge}: {cmd}", "head")
+            out("  Type 'y' to run it, or 'n' to cancel.", "warn")
         else:
-            if getattr(self, "_last_ai_q", ""):
-                self._ai_history.append((self._last_ai_q, text))
+            if question:
+                self._ai_history.append((question, text))
                 self._ai_history = self._ai_history[-15:]
-                self._last_ai_q = ""
-            self.append_line(f"◈ [{self.t['tag']}{m_badge}]", "ai_head")
-            self.append_line(text, "ai")
+            out(f"◈ [{self.t['tag']}{m_badge}]", "ai_head")
+            out(text, "ai")
 
     def closeEvent(self, event) -> None:
         self._q_token += 1
