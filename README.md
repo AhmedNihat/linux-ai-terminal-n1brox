@@ -67,13 +67,14 @@ You mistype a command. The terminal answers `command not found`. You copy the er
 
 <div align="center">
 
-<a href="https://www.youtube.com/watch?v=PryYnP4jdZM">
-  <img src="https://img.youtube.com/vi/PryYnP4jdZM/maxresdefault.jpg" alt="Watch the N1BroX demo on YouTube" width="760">
+<a href="https://www.youtube.com/watch?v=Mbdr7iT9IRw">
+  <img src="https://img.youtube.com/vi/Mbdr7iT9IRw/maxresdefault.jpg" alt="Watch the 1-minute N1BroX demo on YouTube" width="760">
 </a>
 
 <br><br>
 
-<a href="https://www.youtube.com/watch?v=PryYnP4jdZM"><img alt="Watch the full demo on YouTube" src="https://img.shields.io/badge/%E2%96%B6_Watch_the_full_demo-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=02080f"></a>
+<a href="https://www.youtube.com/watch?v=Mbdr7iT9IRw"><img alt="Watch the 1-minute demo on YouTube" src="https://img.shields.io/badge/%E2%96%B6_Watch_the_1--min_demo-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=02080f"></a>
+<a href="https://www.youtube.com/watch?v=MbN593GAe_8"><img alt="Watch the 3-minute setup tutorial on YouTube" src="https://img.shields.io/badge/%E2%96%B6_3--min_setup_tutorial-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=02080f"></a>
 
 </div>
 
@@ -128,7 +129,8 @@ nihat ~/projects/api [⎇ main] (venv) ❯ ai do find the 10 largest files in th
 
 ## Quick Install
 
-One command. Works on **Ubuntu, Debian, Fedora, Arch, and openSUSE** — no `sudo` required:
+One command. Works on **Ubuntu, Debian, Fedora, Arch, and openSUSE** — no `sudo` required.
+Prefer to watch? The [3-minute setup tutorial](https://www.youtube.com/watch?v=MbN593GAe_8) covers install, a free AI key, and your first fix.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AhmedNihat/linux-ai-terminal-n1brox/main/install.sh | bash
