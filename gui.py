@@ -1513,7 +1513,7 @@ class N1BroXDesktopWindow(QMainWindow):
         venv_raw = getattr(self, "_active_venv", "") or ""
         venv_name = Path(venv_raw).name if venv_raw else ""
         user = (
-            (os.environ.get("USER") or os.environ.get("LOGNAME") or Path.home().name)
+            (getattr(self, "_user", "") or os.environ.get("USER") or os.environ.get("LOGNAME") or Path.home().name)
             if self.key == "n1brox"
             else t["tag"]
         )
@@ -2926,6 +2926,7 @@ class N1BroXDesktopWindow(QMainWindow):
             self.config.user_name = new_user
             self.config.save()
             self._user = new_user
+            self._update_prompt()
             self.append_line(f"◈ User profile updated. Hello Boss, {new_user}!", "ok")
             return
 
