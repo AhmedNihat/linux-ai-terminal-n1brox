@@ -20,6 +20,12 @@ log_ok()    { printf "\033[1;32m[OK]\033[0m %s\n" "$1"; }
 log_warn()  { printf "\033[1;33m[WARN]\033[0m %s\n" "$1"; }
 log_error() { printf "\033[1;31m[ERROR]\033[0m %s\n" "$1" >&2; }
 
+# True only when a controlling terminal can actually be opened. `[[ -r /dev/tty ]]` is
+# not enough: the device node is always readable, even with no terminal (CI, cron, ssh -T).
+has_tty() {
+    { : </dev/tty; } 2>/dev/null
+}
+
 read_tty() {
     local reply=""
     printf "%s" "$1" >/dev/tty
@@ -57,7 +63,7 @@ safe_remove_dir() {
 confirm_delete() {
     local target="$1" label="$2"
     [[ -e "${target}" ]] || return 0
-    if [[ -r /dev/tty ]]; then
+    if has_tty; then
         local ans
         ans="$(read_tty $'\033[1;33m[PROMPT]\033[0m Also delete '"${label} (${target})? [y/N]: ")"
         if [[ "${ans}" =~ ^[Yy]$ ]]; then
@@ -105,7 +111,7 @@ PYCFG
 }
 
 setup_initial_config() {
-    [[ -r /dev/tty ]] || return 0
+    has_tty || return 0
     echo ""
     echo "================================================================"
     echo "  N1BroX Quick Setup (Press Enter to skip any step)"
